@@ -42,7 +42,6 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
     private readonly List<WebFunctionEndpointConstruct> _endpoints = [];
     private readonly HashSet<string> _endpointNames = new(StringComparer.Ordinal);
     private readonly List<PolicyStatement> _resourcePolicyStatements = [];
-    private PolicyDocument? _resourcePolicy;
     private Amazon.CDK.CfnResource? _resourcePolicyResource;
     private readonly string _companionRegion;
     private string? _centralizedLogGroupName;
@@ -52,6 +51,10 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
 
     private const string UnmanagedCompanionWarningId =
         "@layeredcraft/cdk-constructs:webFunctionUnmanagedCompanionLogGroup";
+
+    // A web function's single resource policy holds only a handful of statements; this bounds the number of
+    // statement Sids the construct deletes from the L2's policy document.
+    private const int SidStripLimit = 64;
 
     /// <summary>Creates a Web Function.</summary>
     /// <param name="scope">The construct scope.</param>
@@ -262,17 +265,16 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
             {
                 _resourcePolicyResource = resourcePolicy;
                 resourcePolicy.OverrideLogicalId(WebFunctionLogicalIds.Reserve(this, "ResourcePolicy"));
-            }
 
-            // The L2 renders its policy document with generated statement ids ("Sid": "0", "1", ...), which depend
-            // on the order statements were added and so would make two orderings of the same grants synthesize
-            // differently. This library's policy document never assigned statement ids, so replace the L2's document
-            // with the one built here to keep the deployed shape stable.
-            if (resourcePolicy is Amazon.CDK.AWS.Lambda.CfnResourcePolicy policyResource)
-            {
-                _resourcePolicy ??= new PolicyDocument();
-                _resourcePolicy.AddStatements(stored);
-                policyResource.PolicyDocument = _resourcePolicy;
+                // The L2 owns the policy document and keeps every statement added to it, whether through this wrapper
+                // or directly through the exposed Function. It renders generated numeric Sids, though, whose values
+                // depend on insertion order, so two orderings of the same grants would synthesize differently.
+                // Deleting each statement's Sid normalizes the L2's own (live) document in place: every statement is
+                // kept, including ones added directly after the wrapper's, and no Sid is emitted. A web function's
+                // resource policy holds only a handful of statements, so a bounded range is enough; deleting an
+                // index that does not exist is a no-op.
+                for (var i = 0; i < SidStripLimit; i++)
+                    resourcePolicy.AddPropertyDeletionOverride($"PolicyDocument.Statement.{i}.Sid");
             }
         }
 

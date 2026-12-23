@@ -203,6 +203,77 @@ public class WebFunctionResourcePolicyTests
     }
 
     [Fact]
+    public void ResourcePolicy_ShouldKeepL2DirectStatementAddedBeforeWrapperGrant()
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var construct = CreateFunction(stack, out var endpoint);
+
+        construct.Function.AddToResourcePolicy(DirectStatement(endpoint));
+        endpoint.GrantCloudFrontInvoke(DistributionA);
+
+        var statements = ResourcePolicyStatements(TemplateJson(stack));
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "lambda.amazonaws.com");
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "cloudfront.amazonaws.com");
+    }
+
+    [Fact]
+    public void ResourcePolicy_ShouldKeepL2DirectStatementAddedAfterWrapperGrant()
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var construct = CreateFunction(stack, out var endpoint);
+
+        endpoint.GrantCloudFrontInvoke(DistributionA);
+        construct.Function.AddToResourcePolicy(DirectStatement(endpoint));
+
+        var statements = ResourcePolicyStatements(TemplateJson(stack));
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "lambda.amazonaws.com");
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "cloudfront.amazonaws.com");
+    }
+
+    [Fact]
+    public void ResourcePolicy_ShouldSynthesizeTheSameStatementsRegardlessOfL2DirectAndWrapperOrder()
+    {
+        var (_, directFirst) = CdkTestHelper.CreateTestStack("order-a");
+        var constructA = CreateFunction(directFirst, out var endpointA);
+        constructA.Function.AddToResourcePolicy(DirectStatement(endpointA));
+        endpointA.GrantCloudFrontInvoke(DistributionA);
+
+        var (_, wrapperFirst) = CdkTestHelper.CreateTestStack("order-b");
+        var constructB = CreateFunction(wrapperFirst, out var endpointB);
+        endpointB.GrantCloudFrontInvoke(DistributionA);
+        constructB.Function.AddToResourcePolicy(DirectStatement(endpointB));
+
+        StatementSet(directFirst).Should().Be(StatementSet(wrapperFirst));
+    }
+
+    private static PolicyStatement DirectStatement(WebFunctionEndpointConstruct endpoint)
+        => new(new PolicyStatementProps
+        {
+            Effect = Effect.ALLOW,
+            Actions = ["lambda:InvokeWebFunctionEndpoint"],
+            Resources = [endpoint.EndpointArn],
+            Principals = [new ServicePrincipal("lambda.amazonaws.com")],
+        });
+
+    private static IReadOnlyList<JsonElement> ResourcePolicyStatements(JsonElement template)
+        => ResourcesOfTypeStatements(template, "AWS::Lambda::ResourcePolicy").EnumerateArray().ToList();
+
+    private static string? StatementServicePrincipal(JsonElement statement)
+        => statement.TryGetProperty("Principal", out var principal)
+           && principal.TryGetProperty("Service", out var service)
+            ? service.GetString()
+            : null;
+
+    private static string StatementSet(Stack stack)
+    {
+        var statements = ResourcePolicyStatements(TemplateJson(stack))
+            .Select(statement => JsonSerializer.Serialize(statement))
+            .ToList();
+        statements.Sort(StringComparer.Ordinal);
+        return string.Join("|", statements);
+    }
+
+    [Fact]
     public void GrantCloudFrontInvoke_ShouldThrowForApplicationManagedEndpoint()
     {
         var (_, stack) = CdkTestHelper.CreateTestStack();
