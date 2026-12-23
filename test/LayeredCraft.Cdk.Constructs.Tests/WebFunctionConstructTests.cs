@@ -530,6 +530,19 @@ public class WebFunctionConstructTests
     }
 
     [Fact]
+    public void Construct_ShouldExposeTheNativeL2WebFunction()
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var artifacts = Bucket.FromBucketName(stack, "Artifacts", "artifacts");
+
+        var construct = new WebFunctionConstruct(stack, "web-function", DefaultProps(artifacts));
+
+        construct.Function.Should().BeOfType<Amazon.CDK.AWS.Lambda.WebFunction>();
+        construct.Function.Resource.Node.Path.Should().EndWith("/Function");
+        construct.Function.ResourceRevision.Node.Path.Should().EndWith("/Revision");
+    }
+
+    [Fact]
     public void Construct_ShouldNotAddPolicyForExternallyManagedBucket()
     {
         var (_, stack) = CdkTestHelper.CreateTestStack();
