@@ -50,6 +50,7 @@ public sealed class WebFunctionEndpointConstruct : Resource, IWebFunctionEndpoin
 
         endpoint.Resource.OverrideLogicalId(WebFunctionLogicalIds.Reserve(this, "Resource"));
         endpoint.Resource.FunctionName = webFunction.FunctionName;
+        Node.DefaultChild = endpoint.Resource;
 
         EmitRemoteCompanionWarning(webFunction);
     }
