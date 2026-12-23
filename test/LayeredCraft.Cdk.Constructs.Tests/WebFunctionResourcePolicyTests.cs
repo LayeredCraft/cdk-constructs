@@ -6,6 +6,8 @@ using Amazon.CDK;
 using Amazon.CDK.Assertions;
 using Amazon.CDK.AWS.IAM;
 using Amazon.CDK.AWS.S3;
+using Amazon.JSII.Runtime.Deputy;
+using Constructs;
 using AwesomeAssertions;
 using LayeredCraft.Cdk.Constructs;
 using LayeredCraft.Cdk.Constructs.Models;
@@ -230,6 +232,51 @@ public class WebFunctionResourcePolicyTests
         statements.Should().Contain(statement => StatementServicePrincipal(statement) == "cloudfront.amazonaws.com");
     }
 
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(2000)]
+    public void ResourcePolicy_ShouldIncludeStatementAddedByLaterAspect(double priority)
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var construct = CreateFunction(stack, out var endpoint);
+
+        endpoint.GrantCloudFrontInvoke(DistributionA);
+
+        var options = priority < 0 ? null : new AspectOptions { Priority = priority };
+        var aspect = new AddDirectStatementAspect(construct, endpoint);
+        Aspects.Of(stack).Add(aspect, options);
+
+        var statements = ResourcePolicyStatements(TemplateJson(stack));
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "lambda.amazonaws.com");
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "cloudfront.amazonaws.com");
+        statements.Should().NotContain(statement => StatementHasSid(statement));
+    }
+
+    private sealed class AddDirectStatementAspect : DeputyBase, IAspect
+    {
+        private readonly WebFunctionConstruct _construct;
+        private readonly WebFunctionEndpointConstruct _endpoint;
+        private bool _added;
+
+        internal AddDirectStatementAspect(
+            WebFunctionConstruct construct,
+            WebFunctionEndpointConstruct endpoint)
+            : base(new DeputyProps(Array.Empty<object>()))
+        {
+            _construct = construct;
+            _endpoint = endpoint;
+        }
+
+        public void Visit(IConstruct node)
+        {
+            if (_added || node is not Amazon.CDK.AWS.Lambda.CfnResourcePolicy)
+                return;
+
+            _added = true;
+            _construct.Function.AddToResourcePolicy(DirectStatement(_endpoint));
+        }
+    }
+
     [Fact]
     public void ResourcePolicy_ShouldSynthesizeTheSameStatementsRegardlessOfL2DirectAndWrapperOrder()
     {
@@ -306,6 +353,9 @@ public class WebFunctionResourcePolicyTests
 
     private static IReadOnlyList<JsonElement> ResourcePolicyStatements(JsonElement template)
         => ResourcesOfTypeStatements(template, "AWS::Lambda::ResourcePolicy").EnumerateArray().ToList();
+
+    private static bool StatementHasSid(JsonElement statement)
+        => statement.TryGetProperty("Sid", out _);
 
     private static string? StatementServicePrincipal(JsonElement statement)
         => statement.TryGetProperty("Principal", out var principal)

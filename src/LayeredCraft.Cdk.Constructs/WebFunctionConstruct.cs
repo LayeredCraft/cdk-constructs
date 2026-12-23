@@ -124,8 +124,6 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
         DefaultEndpoint = CreateDefaultEndpoint(props.Endpoint);
 
         Endpoints = _endpoints.AsReadOnly();
-
-        Aspects.Of(this).Add(new SidFreeResourcePolicyAspect());
     }
 
     /// <summary>
@@ -262,6 +260,14 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
         {
             _resourcePolicyResource = resourcePolicy;
             resourcePolicy.OverrideLogicalId(WebFunctionLogicalIds.Reserve(this, "ResourcePolicy"));
+
+            if (resourcePolicy is Amazon.CDK.AWS.Lambda.CfnResourcePolicy policy
+                && policy.PolicyDocument is PolicyDocument liveDocument)
+            {
+                resourcePolicy.AddPropertyOverride(
+                    "PolicyDocument",
+                    new SidFreeResourcePolicyDocument(liveDocument));
+            }
         }
 
         return _resourcePolicyResource
@@ -270,59 +276,77 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
     }
 
     /// <summary>
-    /// Rewrites the L2's resource-policy document at synthesis time with the generated numeric statement ids
-    /// removed. The L2's document holds every statement added to it, whether through this wrapper or directly
-    /// through the exposed <see cref="Function"/>, but it renders generated <c>Sid</c> values whose numbers depend
-    /// on insertion order, so two orderings of the same grants would synthesize differently. Running at synthesis
-    /// lets the rewrite see the final statement list, so there is no fixed statement count.
+    /// Renders the L2 resource-policy document without the generated numeric statement ids at resolution time.
+    /// The L2 renders generated <c>Sid</c> values whose numbers depend on insertion order, so two orderings of the
+    /// same grants would synthesize differently. Reading the live document at resolution time keeps statements
+    /// added after this construct's first contribution, including by later aspects and directly through the exposed
+    /// <see cref="Function"/>, in the synthesized policy.
     /// </summary>
-    private sealed class SidFreeResourcePolicyAspect : DeputyBase, IAspect
+    private sealed class SidFreeResourcePolicyDocument : PolicyDocument
     {
-        internal SidFreeResourcePolicyAspect()
-            : base(new DeputyProps(Array.Empty<object>()))
-        {
-        }
+        private readonly PolicyDocument _document;
 
-        public void Visit(IConstruct node)
+        internal SidFreeResourcePolicyDocument(PolicyDocument document)
+            : base((IPolicyDocumentProps?)null)
+            => _document = document;
+
+        public override object Resolve(IResolveContext context)
+            => PolicyDocument.FromJson(CopyWithoutSids(_document.ToJSON())).Resolve(context);
+
+        private static object CopyWithoutSids(object document)
         {
-            if (node is Amazon.CDK.AWS.Lambda.CfnResourcePolicy policy
-                && policy.PolicyDocument is PolicyDocument document)
+            if (document is not IDictionary<string, object> map)
+                return CopyValue(document);
+
+            var copy = new Dictionary<string, object>(map.Count, StringComparer.Ordinal);
+            foreach (var pair in map)
             {
-                policy.PolicyDocument = PolicyDocument.FromJson(RemoveSids(document.ToJSON()));
+                copy[pair.Key] = pair.Key == "Statement"
+                    ? CopyStatements(pair.Value)
+                    : CopyValue(pair.Value);
             }
+
+            return copy;
         }
 
-        private static object RemoveSids(object document)
-        {
-            if (document is not IDictionary<string, object> map
-                || !map.TryGetValue("Statement", out var statements))
-            {
-                return document;
-            }
-
-            return new Dictionary<string, object>(map)
-            {
-                ["Statement"] = RemoveStatementSids(statements),
-            };
-        }
-
-        private static object RemoveStatementSids(object statements)
+        private static object CopyStatements(object statements)
             => statements switch
             {
-                IDictionary<string, object> single => RemoveSid(single),
+                IDictionary<string, object> single => CopyStatement(single),
                 IEnumerable<object> list => list
-                    .Select(item => item is IDictionary<string, object> map ? RemoveSid(map) : item)
+                    .Select(item => item is IDictionary<string, object> map ? CopyStatement(map) : CopyValue(item))
                     .ToArray(),
-                _ => statements,
+                _ => CopyValue(statements),
             };
 
-        private static object RemoveSid(IDictionary<string, object> statement)
+        private static Dictionary<string, object> CopyStatement(IDictionary<string, object> statement)
         {
-            if (!statement.ContainsKey("Sid"))
-                return statement;
+            var copy = new Dictionary<string, object>(statement.Count, StringComparer.Ordinal);
+            foreach (var pair in statement)
+            {
+                if (pair.Key == "Sid")
+                    continue;
 
-            var copy = new Dictionary<string, object>(statement);
-            copy.Remove("Sid");
+                copy[pair.Key] = CopyValue(pair.Value);
+            }
+
+            return copy;
+        }
+
+        private static object CopyValue(object value)
+            => value switch
+            {
+                IDictionary<string, object> map => CopyMap(map),
+                IEnumerable<object> list => list.Select(CopyValue).ToArray(),
+                _ => value,
+            };
+
+        private static Dictionary<string, object> CopyMap(IDictionary<string, object> map)
+        {
+            var copy = new Dictionary<string, object>(map.Count, StringComparer.Ordinal);
+            foreach (var pair in map)
+                copy[pair.Key] = CopyValue(pair.Value);
+
             return copy;
         }
     }
