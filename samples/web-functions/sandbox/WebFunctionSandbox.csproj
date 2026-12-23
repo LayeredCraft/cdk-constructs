@@ -19,7 +19,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Amazon.CDK.Lib" Version="2.274.0" />
+    <PackageReference Include="Amazon.CDK.Lib" Version="2.279.0" />
   </ItemGroup>
 
   <ItemGroup>
