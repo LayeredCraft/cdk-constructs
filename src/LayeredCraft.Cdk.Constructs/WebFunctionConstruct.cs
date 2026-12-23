@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Linq;
 using Amazon.CDK;
 using Amazon.CDK.AWS.IAM;
 using Amazon.CDK.AWS.Lambda;
@@ -51,10 +52,6 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
 
     private const string UnmanagedCompanionWarningId =
         "@layeredcraft/cdk-constructs:webFunctionUnmanagedCompanionLogGroup";
-
-    // A web function's single resource policy holds only a handful of statements; this bounds the number of
-    // statement Sids the construct deletes from the L2's policy document.
-    private const int SidStripLimit = 64;
 
     /// <summary>Creates a Web Function.</summary>
     /// <param name="scope">The construct scope.</param>
@@ -127,6 +124,8 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
         DefaultEndpoint = CreateDefaultEndpoint(props.Endpoint);
 
         Endpoints = _endpoints.AsReadOnly();
+
+        Aspects.Of(this).Add(new SidFreeResourcePolicyAspect());
     }
 
     /// <summary>
@@ -259,28 +258,73 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
                 $"The resource policy for Web Function '{Node.Path}' did not accept an invocation statement.");
         }
 
-        if (result.PolicyDependable is CfnResource resourcePolicy)
+        if (result.PolicyDependable is CfnResource resourcePolicy && _resourcePolicyResource is null)
         {
-            if (_resourcePolicyResource is null)
-            {
-                _resourcePolicyResource = resourcePolicy;
-                resourcePolicy.OverrideLogicalId(WebFunctionLogicalIds.Reserve(this, "ResourcePolicy"));
-
-                // The L2 owns the policy document and keeps every statement added to it, whether through this wrapper
-                // or directly through the exposed Function. It renders generated numeric Sids, though, whose values
-                // depend on insertion order, so two orderings of the same grants would synthesize differently.
-                // Deleting each statement's Sid normalizes the L2's own (live) document in place: every statement is
-                // kept, including ones added directly after the wrapper's, and no Sid is emitted. A web function's
-                // resource policy holds only a handful of statements, so a bounded range is enough; deleting an
-                // index that does not exist is a no-op.
-                for (var i = 0; i < SidStripLimit; i++)
-                    resourcePolicy.AddPropertyDeletionOverride($"PolicyDocument.Statement.{i}.Sid");
-            }
+            _resourcePolicyResource = resourcePolicy;
+            resourcePolicy.OverrideLogicalId(WebFunctionLogicalIds.Reserve(this, "ResourcePolicy"));
         }
 
         return _resourcePolicyResource
                ?? throw new InvalidOperationException(
                    $"The resource policy for Web Function '{Node.Path}' was not created.");
+    }
+
+    /// <summary>
+    /// Rewrites the L2's resource-policy document at synthesis time with the generated numeric statement ids
+    /// removed. The L2's document holds every statement added to it, whether through this wrapper or directly
+    /// through the exposed <see cref="Function"/>, but it renders generated <c>Sid</c> values whose numbers depend
+    /// on insertion order, so two orderings of the same grants would synthesize differently. Running at synthesis
+    /// lets the rewrite see the final statement list, so there is no fixed statement count.
+    /// </summary>
+    private sealed class SidFreeResourcePolicyAspect : DeputyBase, IAspect
+    {
+        internal SidFreeResourcePolicyAspect()
+            : base(new DeputyProps(Array.Empty<object>()))
+        {
+        }
+
+        public void Visit(IConstruct node)
+        {
+            if (node is Amazon.CDK.AWS.Lambda.CfnResourcePolicy policy
+                && policy.PolicyDocument is PolicyDocument document)
+            {
+                policy.PolicyDocument = PolicyDocument.FromJson(RemoveSids(document.ToJSON()));
+            }
+        }
+
+        private static object RemoveSids(object document)
+        {
+            if (document is not IDictionary<string, object> map
+                || !map.TryGetValue("Statement", out var statements))
+            {
+                return document;
+            }
+
+            return new Dictionary<string, object>(map)
+            {
+                ["Statement"] = RemoveStatementSids(statements),
+            };
+        }
+
+        private static object RemoveStatementSids(object statements)
+            => statements switch
+            {
+                IDictionary<string, object> single => RemoveSid(single),
+                IEnumerable<object> list => list
+                    .Select(item => item is IDictionary<string, object> map ? RemoveSid(map) : item)
+                    .ToArray(),
+                _ => statements,
+            };
+
+        private static object RemoveSid(IDictionary<string, object> statement)
+        {
+            if (!statement.ContainsKey("Sid"))
+                return statement;
+
+            var copy = new Dictionary<string, object>(statement);
+            copy.Remove("Sid");
+            return copy;
+        }
     }
 
     private IRole CreateExecutionRole()

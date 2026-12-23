@@ -246,6 +246,55 @@ public class WebFunctionResourcePolicyTests
         StatementSet(directFirst).Should().Be(StatementSet(wrapperFirst));
     }
 
+    [Fact]
+    public void ResourcePolicy_ShouldStripSidsForManyStatementsRegardlessOfOrder()
+    {
+        var (_, forward) = CdkTestHelper.CreateTestStack("many-forward");
+        var forwardConstruct = CreateFunction(forward, out var forwardEndpoint);
+        AddManyStatements(forwardConstruct, forwardEndpoint, reverse: false);
+
+        var (_, reverse) = CdkTestHelper.CreateTestStack("many-reverse");
+        var reverseConstruct = CreateFunction(reverse, out var reverseEndpoint);
+        AddManyStatements(reverseConstruct, reverseEndpoint, reverse: true);
+
+        var forwardSet = StatementSet(forward);
+        forwardSet.Should().NotContain("Sid");
+        forwardSet.Should().Be(StatementSet(reverse));
+    }
+
+    // Mixes wrapper grants and direct L2 contributions so the policy has well over the number of statements a fixed
+    // range would cover, in an order the caller controls.
+    private static void AddManyStatements(
+        WebFunctionConstruct construct,
+        WebFunctionEndpointConstruct endpoint,
+        bool reverse)
+    {
+        const int count = 72;
+
+        var indices = Enumerable.Range(0, count).ToList();
+        if (reverse)
+            indices.Reverse();
+
+        foreach (var index in indices)
+        {
+            if (index % 2 == 0)
+            {
+                endpoint.GrantCloudFrontInvoke(
+                    $"arn:aws:cloudfront::123456789012:distribution/E{index:D4}");
+            }
+            else
+            {
+                construct.Function.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+                {
+                    Effect = Effect.ALLOW,
+                    Actions = ["lambda:InvokeWebFunctionEndpoint"],
+                    Resources = [endpoint.EndpointArn],
+                    Principals = [new ServicePrincipal($"s{index:D4}.amazonaws.com")],
+                }));
+            }
+        }
+    }
+
     private static PolicyStatement DirectStatement(WebFunctionEndpointConstruct endpoint)
         => new(new PolicyStatementProps
         {
