@@ -1,11 +1,5 @@
 {
   "Resources": {
-    "webfunctionFunction46F1F768": {
-      "Type": "AWS::Lambda::WebFunction",
-      "Properties": {
-        "FunctionName": "golden-web-function"
-      }
-    },
     "webfunctionExecutionRole7793F0D5": {
       "Type": "AWS::IAM::Role",
       "Properties": {
@@ -35,6 +29,12 @@
             ]
           }
         ]
+      }
+    },
+    "webfunctionFunction46F1F768": {
+      "Type": "AWS::Lambda::WebFunction",
+      "Properties": {
+        "FunctionName": "golden-web-function"
       }
     },
     "webfunctionRevisionB2BF6DC1": {
@@ -87,6 +87,7 @@
         ]
       },
       "DependsOn": [
+        "webfunctionFunction46F1F768",
         "webfunctionRevisionB2BF6DC1"
       ]
     }

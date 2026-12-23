@@ -5,13 +5,23 @@ using Amazon.CDK;
 using Amazon.CDK.AWS.IAM;
 using Amazon.CDK.AWS.Lambda;
 using Amazon.CDK.AWS.Logs;
+using Amazon.CDK.AWS.S3;
 using Amazon.JSII.Runtime.Deputy;
 using Constructs;
 using LayeredCraft.Cdk.Constructs.Models;
 // Amazon.CDK.Lib 2.278.0 adds same-named Web Function types to Amazon.CDK.AWS.Lambda;
 // these aliases keep this library's own types unambiguous.
 using IWebFunctionEndpointOptions = LayeredCraft.Cdk.Constructs.Models.IWebFunctionEndpointOptions;
+using WebFunctionCodeConfig = LayeredCraft.Cdk.Constructs.Models.WebFunctionCodeConfig;
 using WebFunctionEndpointType = LayeredCraft.Cdk.Constructs.Models.WebFunctionEndpointType;
+using L2WebFunction = Amazon.CDK.AWS.Lambda.WebFunction;
+using L2WebFunctionAuthType = Amazon.CDK.AWS.Lambda.WebFunctionAuthType;
+using L2WebFunctionCode = Amazon.CDK.AWS.Lambda.WebFunctionCode;
+using L2WebFunctionDefaultEndpointOptions = Amazon.CDK.AWS.Lambda.WebFunctionDefaultEndpointOptions;
+using L2WebFunctionEndpointLocation = Amazon.CDK.AWS.Lambda.WebFunctionEndpointLocation;
+using L2WebFunctionEndpointOptions = Amazon.CDK.AWS.Lambda.WebFunctionEndpointOptions;
+using L2WebFunctionProps = Amazon.CDK.AWS.Lambda.WebFunctionProps;
+using L2WebFunctionRuntime = Amazon.CDK.AWS.Lambda.WebFunctionRuntime;
 
 namespace LayeredCraft.Cdk.Constructs;
 
@@ -19,15 +29,21 @@ namespace LayeredCraft.Cdk.Constructs;
 /// Creates an <c>AWS::Lambda::WebFunction</c>, its first revision, execution role, logging, and default endpoint.
 /// Additional endpoints, resource-policy ownership, and invoke grants are added by later releases.
 /// </summary>
+/// <remarks>
+/// This construct is built on the native <see cref="L2WebFunction"/> L2 in <c>Amazon.CDK.AWS.Lambda</c>. The L2
+/// creates the function, revision and endpoint one construct level below this one, so each of their logical ids is
+/// pinned back to the id the pre-L2 (L1) implementation generated (see <see cref="WebFunctionLogicalIds"/>). The
+/// execution role, the two CloudWatch Logs groups, the single resource policy, the invoke grants, and the CloudFront
+/// origin helpers stay owned by this construct because the L2 does not provide equivalent behaviour.
+/// </remarks>
 public sealed class WebFunctionConstruct : Construct, IGrantable
 {
-    private readonly CfnWebFunction _function;
-    private readonly CfnWebFunctionRevision _revision;
+    private readonly L2WebFunction _function;
     private readonly List<WebFunctionEndpointConstruct> _endpoints = [];
     private readonly HashSet<string> _endpointNames = new(StringComparer.Ordinal);
-    private PolicyDocument? _resourcePolicy;
     private readonly List<PolicyStatement> _resourcePolicyStatements = [];
-    private Amazon.CDK.AWS.Lambda.CfnResourcePolicy? _resourcePolicyResource;
+    private PolicyDocument? _resourcePolicy;
+    private Amazon.CDK.CfnResource? _resourcePolicyResource;
     private readonly string _companionRegion;
     private string? _centralizedLogGroupName;
     private bool _grantsCompanionWrite;
@@ -54,14 +70,9 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
         WebFunctionValidation.ValidateMaxConcurrencyPerEnvironment(props.MaxConcurrencyPerEnvironment);
         WebFunctionValidation.ValidateEnvironmentVariables(props.EnvironmentVariables);
         WebFunctionValidation.ValidateEntryPoint(props.EntryPoint, props.EnvironmentVariables);
+        ValidateEndpointOptions(props.Endpoint);
 
         FunctionName = props.FunctionName;
-
-        _function = new CfnWebFunction(this, "Function", new CfnWebFunctionProps
-        {
-            FunctionName = props.FunctionName,
-        });
-        Node.DefaultChild = _function;
 
         Role = props.Role ?? CreateExecutionRole();
         Logs = props.Logs;
@@ -75,66 +86,63 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
 
         var codeConfig = props.Code.Bind(this);
 
-        _revision = new CfnWebFunctionRevision(this, "Revision", new CfnWebFunctionRevisionProps
-        {
-            FunctionName = props.FunctionName,
-            BuildConfig = new CfnWebFunctionRevision.BuildConfigProperty
-            {
-                CodeConfig = new CfnWebFunctionRevision.CodeConfigProperty
-                {
-                    S3Object = new CfnWebFunctionRevision.S3ObjectProperty
-                    {
-                        Bucket = codeConfig.Bucket,
-                        Key = codeConfig.Key,
-                        VersionId = codeConfig.VersionId,
-                    },
-                },
-                RuntimeConfig = new CfnWebFunctionRevision.RuntimeConfigProperty
-                {
-                    Runtime = props.Runtime.Name,
-                },
-            },
-            ServiceConfig = new CfnWebFunctionRevision.ServiceConfigProperty
-            {
-                ExecutionRoleArn = Role.RoleArn,
-                EnvironmentVariables = BuildEnvironmentVariables(props),
-                TimeoutSeconds = props.Timeout.ToSeconds(),
-                MaxConcurrencyPerEnvironment = props.MaxConcurrencyPerEnvironment,
-                TelemetryConfig = BuildTelemetryConfig(props, logGroupName),
-            },
-            Description = props.Description,
-        });
+        var functionLogicalId = WebFunctionLogicalIds.Reserve(this, "Function");
+        var revisionLogicalId = WebFunctionLogicalIds.Reserve(this, "Revision");
 
-        _revision.AddResourceDependency(_function, "The revision belongs to the Web Function.");
+        _function = new L2WebFunction(this, "WebFunction", BuildFunctionProps(props, codeConfig, logGroup));
+        Node.DefaultChild = _function.Resource;
+
+        _function.Resource.OverrideLogicalId(functionLogicalId);
+        _function.ResourceRevision.OverrideLogicalId(revisionLogicalId);
+        _function.ResourceRevision.FunctionName = props.FunctionName;
+
+        // The L2 always creates a log group when none is supplied. ServiceDefault means "let the service own both
+        // groups", so an imported reference keeps the L2 from creating a resource and the revision's telemetry is
+        // trimmed back to the service-default shape (no LogGroup; the levels only when the caller set them).
+        if (props.Logs is WebFunctionLogsServiceDefault)
+        {
+            var hasLevels = props.ApplicationLogLevel.HasValue || props.SystemLogLevel.HasValue;
+            _function.ResourceRevision.AddPropertyDeletionOverride(
+                hasLevels
+                    ? "ServiceConfig.TelemetryConfig.LoggingConfig.LogGroup"
+                    : "ServiceConfig.TelemetryConfig");
+        }
+
         if (Role.Node.DefaultChild is CfnResource roleCfn)
-            _revision.Node.AddDependency(roleCfn);
+            _function.ResourceRevision.Node.AddDependency(roleCfn);
         if (logGroup is not null && ShouldDependOn(logGroup))
-            _revision.Node.AddDependency(logGroup);
+            _function.ResourceRevision.Node.AddDependency(logGroup);
         if (localLogGroup is not null && ShouldDependOn(localLogGroup))
-            _revision.Node.AddDependency(localLogGroup);
+            _function.ResourceRevision.Node.AddDependency(localLogGroup);
         if (codeConfig.PolicyDependable is not null)
-            _revision.Node.AddDependency(codeConfig.PolicyDependable);
+            _function.ResourceRevision.Node.AddDependency(codeConfig.PolicyDependable);
 
         LogGroup = logGroup;
         LocalLogGroup = localLogGroup;
 
         _endpointNames.Add(props.Endpoint.EndpointName);
-        DefaultEndpoint = CreateEndpoint("DefaultEndpoint", props.Endpoint);
+        DefaultEndpoint = CreateDefaultEndpoint(props.Endpoint);
 
         Endpoints = _endpoints.AsReadOnly();
     }
+
+    /// <summary>
+    /// The native AWS CDK L2 <c>WebFunction</c> this construct wraps. Exposed for escape hatches and for consumers
+    /// that want to pass the function to other native CDK L2 constructs.
+    /// </summary>
+    public L2WebFunction Function => _function;
 
     /// <summary>The Web Function name.</summary>
     public string FunctionName { get; }
 
     /// <summary>The Web Function ARN.</summary>
-    public string FunctionArn => _function.AttrFunctionArn;
+    public string FunctionArn => _function.WebFunctionArn;
 
     /// <summary>The current revision id.</summary>
-    public string RevisionId => _revision.AttrRevisionId;
+    public string RevisionId => _function.RevisionId;
 
     /// <summary>The current revision ARN.</summary>
-    public string RevisionArn => _revision.AttrRevisionArn;
+    public string RevisionArn => _function.RevisionArn;
 
     /// <summary>The execution role, created or supplied.</summary>
     public IRole Role { get; }
@@ -176,6 +184,7 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
         ArgumentNullException.ThrowIfNull(options);
 
         WebFunctionValidation.ValidateEndpointChildId(id);
+        ValidateEndpointOptions(options);
 
         if (!_endpointNames.Add(options.EndpointName))
         {
@@ -183,28 +192,43 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
                 $"An endpoint named '{options.EndpointName}' already exists on Web Function '{FunctionName}'.");
         }
 
-        return CreateEndpoint(id, options);
-    }
-
-    private WebFunctionEndpointConstruct CreateEndpoint(string id, IWebFunctionEndpointOptions options)
-    {
-        var endpoint = new WebFunctionEndpointConstruct(this, id, this, options);
-        endpoint.CfnEndpoint.AddResourceDependency(_revision, "The endpoint serves the revision.");
+        var l2Endpoint = _function.AddEndpoint(id, BuildEndpointOptions(options));
+        var endpoint = new WebFunctionEndpointConstruct(this, id, this, options, l2Endpoint);
         _endpoints.Add(endpoint);
-
-        if (options.EndpointType is WebFunctionEndpointType.PerRegion or WebFunctionEndpointType.MultiRegion)
-        {
-            _hasNonHomeRegionEndpoint = true;
-
-            if (_grantsCompanionWrite && _centralizedLogGroupName is not null)
-                GrantCompanionCreateGroup(_centralizedLogGroupName);
-        }
+        RegisterNonHomeEndpoint(options);
 
         return endpoint;
     }
 
+    private WebFunctionEndpointConstruct CreateDefaultEndpoint(IWebFunctionEndpointOptions options)
+    {
+        var endpoint = new WebFunctionEndpointConstruct(this, "DefaultEndpoint", this, options, _function.Endpoint);
+        _endpoints.Add(endpoint);
+        RegisterNonHomeEndpoint(options);
+        return endpoint;
+    }
+
+    private void RegisterNonHomeEndpoint(IWebFunctionEndpointOptions options)
+    {
+        if (options.EndpointType is not (WebFunctionEndpointType.PerRegion or WebFunctionEndpointType.MultiRegion))
+            return;
+
+        _hasNonHomeRegionEndpoint = true;
+
+        if (_grantsCompanionWrite && _centralizedLogGroupName is not null)
+            GrantCompanionCreateGroup(_centralizedLogGroupName);
+    }
+
+    private void ValidateEndpointOptions(IWebFunctionEndpointOptions options)
+    {
+        WebFunctionValidation.ValidateEndpointName(options.EndpointName);
+        WebFunctionValidation.ValidateRegions(options.EndpointType, options.Regions, Stack.Of(this).Region);
+        WebFunctionValidation.ValidateMaxEnvironments(options.MaxEnvironments);
+        WebFunctionValidation.ValidateRateLimit(options.RateLimit);
+    }
+
     /// <summary>Adds a statement to the function's single resource policy, creating it on first use.</summary>
-    internal Amazon.CDK.AWS.Lambda.CfnResourcePolicy AddResourcePolicyStatement(PolicyStatement statement)
+    internal CfnResource AddResourcePolicyStatement(PolicyStatement statement)
     {
         WebFunctionValidation.ValidateResourcePolicyStatement(statement);
 
@@ -225,19 +249,36 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
 
         _resourcePolicyStatements.Add(stored);
 
-        _resourcePolicy ??= new PolicyDocument();
-        _resourcePolicy.AddStatements(stored);
+        var result = _function.AddToResourcePolicy(stored);
+        if (!result.StatementAdded)
+        {
+            throw new InvalidOperationException(
+                $"The resource policy for Web Function '{Node.Path}' did not accept an invocation statement.");
+        }
 
-        _resourcePolicyResource ??= new Amazon.CDK.AWS.Lambda.CfnResourcePolicy(
-            this,
-            "ResourcePolicy",
-            new Amazon.CDK.AWS.Lambda.CfnResourcePolicyProps
+        if (result.PolicyDependable is CfnResource resourcePolicy)
+        {
+            if (_resourcePolicyResource is null)
             {
-                ResourceArn = _function.AttrFunctionArn,
-                PolicyDocument = _resourcePolicy,
-            });
+                _resourcePolicyResource = resourcePolicy;
+                resourcePolicy.OverrideLogicalId(WebFunctionLogicalIds.Reserve(this, "ResourcePolicy"));
+            }
 
-        return _resourcePolicyResource;
+            // The L2 renders its policy document with generated statement ids ("Sid": "0", "1", ...), which depend
+            // on the order statements were added and so would make two orderings of the same grants synthesize
+            // differently. This library's policy document never assigned statement ids, so replace the L2's document
+            // with the one built here to keep the deployed shape stable.
+            if (resourcePolicy is Amazon.CDK.AWS.Lambda.CfnResourcePolicy policyResource)
+            {
+                _resourcePolicy ??= new PolicyDocument();
+                _resourcePolicy.AddStatements(stored);
+                policyResource.PolicyDocument = _resourcePolicy;
+            }
+        }
+
+        return _resourcePolicyResource
+               ?? throw new InvalidOperationException(
+                   $"The resource policy for Web Function '{Node.Path}' was not created.");
     }
 
     private IRole CreateExecutionRole()
@@ -250,48 +291,120 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
         return role;
     }
 
+    private L2WebFunctionProps BuildFunctionProps(
+        IWebFunctionConstructProps props,
+        WebFunctionCodeConfig codeConfig,
+        ILogGroup? logGroup)
+    {
+        // The artifact is always bound through an imported reference so the L2 never adds its own bucket-policy
+        // statement. Read access for an owned bucket is granted by WebFunctionCode.Bind, and an externally managed
+        // or imported bucket must gain no statement at all (Sharedale owns its artifact bucket policy).
+        var codeBucket = Bucket.FromBucketName(this, "CodeBucket", codeConfig.Bucket);
+
+        return new L2WebFunctionProps
+        {
+            WebFunctionName = props.FunctionName,
+            Code = L2WebFunctionCode.FromBucket(codeBucket, codeConfig.Key, codeConfig.VersionId),
+            Runtime = L2WebFunctionRuntime.Of(props.Runtime.Name),
+            DefaultEndpointAuth = MapAuthType(props.Endpoint.AuthType),
+            DefaultEndpoint = BuildDefaultEndpointOptions(props.Endpoint),
+            Role = Role,
+            LogGroup = logGroup ?? ResolveServiceDefaultLogGroup(props),
+            Timeout = props.Timeout,
+            MaxConcurrencyPerEnvironment = props.MaxConcurrencyPerEnvironment,
+            Environment = BuildUserEnvironmentVariables(props),
+            EntryPoint = string.IsNullOrEmpty(props.EntryPoint) ? null : props.EntryPoint,
+            ApplicationLogLevel = props.ApplicationLogLevel,
+            SystemLogLevel = props.SystemLogLevel,
+            RevisionDescription = props.Description,
+        };
+    }
+
+    private ILogGroup ResolveServiceDefaultLogGroup(IWebFunctionConstructProps props)
+        => Amazon.CDK.AWS.Logs.LogGroup.FromLogGroupName(
+            this,
+            "ServiceDefaultLogGroup",
+            $"/aws/lambda/web/{props.FunctionName}");
+
+
+    private static L2WebFunctionDefaultEndpointOptions BuildDefaultEndpointOptions(IWebFunctionEndpointOptions options)
+        => new()
+        {
+            EndpointName = options.EndpointName,
+            EndpointLocation = MapEndpointLocation(options.EndpointType, options.Regions),
+            MaxEnvironments = options.MaxEnvironments,
+            RateLimit = options.RateLimit,
+            EndpointDescription = string.IsNullOrEmpty(options.Description) ? null : options.Description,
+        };
+
+    private static L2WebFunctionEndpointOptions BuildEndpointOptions(IWebFunctionEndpointOptions options)
+        => new()
+        {
+            AuthType = MapAuthType(options.AuthType),
+            EndpointName = options.EndpointName,
+            EndpointLocation = MapEndpointLocation(options.EndpointType, options.Regions),
+            MaxEnvironments = options.MaxEnvironments,
+            RateLimit = options.RateLimit,
+            EndpointDescription = string.IsNullOrEmpty(options.Description) ? null : options.Description,
+        };
+
+    private static L2WebFunctionAuthType MapAuthType(Models.WebFunctionAuthType authType)
+        => authType == Models.WebFunctionAuthType.IamAuth
+            ? L2WebFunctionAuthType.IAM_AUTH
+            : L2WebFunctionAuthType.APPLICATION_MANAGED;
+
+    private static L2WebFunctionEndpointLocation MapEndpointLocation(
+        WebFunctionEndpointType endpointType,
+        IReadOnlyList<string> regions)
+        => endpointType switch
+        {
+            WebFunctionEndpointType.MultiRegion => L2WebFunctionEndpointLocation.MultiRegion([.. regions]),
+            WebFunctionEndpointType.PerRegion => L2WebFunctionEndpointLocation.PerRegion([.. regions]),
+            _ => L2WebFunctionEndpointLocation.HomeRegion(),
+        };
+
     private (ILogGroup? LogGroup, string? LogGroupName, ILogGroup? LocalLogGroup) ResolveLogs(
         IWebFunctionConstructProps props)
     {
         switch (props.Logs)
         {
             case WebFunctionLogsCreate create:
-            {
-                var centralizedName = $"/aws/lambda/web/{props.FunctionName}";
-
-                var group = new LogGroup(this, "LogGroup", new LogGroupProps
                 {
-                    LogGroupName = centralizedName,
-                    Retention = create.Retention,
-                    RemovalPolicy = create.RemovalPolicy,
-                });
+                    var centralizedName = $"/aws/lambda/web/{props.FunctionName}";
 
-                var companion = new LogGroup(this, "LocalLogGroup", new LogGroupProps
-                {
-                    LogGroupName = $"{centralizedName}.local",
-                    Retention = create.CompanionRetention,
-                    RemovalPolicy = create.RemovalPolicy,
-                });
+                    var group = new LogGroup(this, "LogGroup", new LogGroupProps
+                    {
+                        LogGroupName = centralizedName,
+                        Retention = create.Retention,
+                        RemovalPolicy = create.RemovalPolicy,
+                    });
 
-                _centralizedLogGroupName = centralizedName;
-                return (group, group.LogGroupName, companion);
-            }
-            case WebFunctionLogsUse use:
-            {
-                _centralizedLogGroupName = use.LogGroup.LogGroupName;
+                    var companion = new LogGroup(this, "LocalLogGroup", new LogGroupProps
+                    {
+                        LogGroupName = $"{centralizedName}.local",
+                        Retention = create.CompanionRetention,
+                        RemovalPolicy = create.RemovalPolicy,
+                    });
 
-                if (ShouldGrantWrite(use.LogGroup))
-                {
-                    _grantsCompanionWrite = true;
-                    use.LogGroup.GrantWrite(Role);
-                    GrantCompanionWrite(use.LogGroup.LogGroupName);
-
-                    if (use.Companion is null)
-                        GrantCompanionCreateGroup(use.LogGroup.LogGroupName);
+                    _centralizedLogGroupName = centralizedName;
+                    return (group, group.LogGroupName, companion);
                 }
+            case WebFunctionLogsUse use:
+                {
+                    _centralizedLogGroupName = use.LogGroup.LogGroupName;
 
-                return (use.LogGroup, use.LogGroup.LogGroupName, use.Companion);
-            }
+                    if (ShouldGrantWrite(use.LogGroup))
+                    {
+                        _grantsCompanionWrite = true;
+                        use.LogGroup.GrantWrite(Role);
+                        GrantCompanionWrite(use.LogGroup.LogGroupName);
+
+                        if (use.Companion is null)
+                            GrantCompanionCreateGroup(use.LogGroup.LogGroupName);
+                    }
+
+                    return (use.LogGroup, use.LogGroup.LogGroupName, use.Companion);
+                }
             default:
                 _centralizedLogGroupName = $"/aws/lambda/web/{props.FunctionName}";
                 return (null, null, null);
@@ -387,38 +500,11 @@ public sealed class WebFunctionConstruct : Construct, IGrantable
         return !name.StartsWith("/aws/lambda/", StringComparison.Ordinal);
     }
 
-    private static Dictionary<string, string>? BuildEnvironmentVariables(IWebFunctionConstructProps props)
+    private static Dictionary<string, string>? BuildUserEnvironmentVariables(IWebFunctionConstructProps props)
     {
-        var variables = new Dictionary<string, string>();
-
-        if (props.EnvironmentVariables is not null)
-        {
-            foreach (var entry in props.EnvironmentVariables)
-                variables[entry.Key] = entry.Value;
-        }
-
-        if (!string.IsNullOrEmpty(props.EntryPoint))
-            variables[WebFunctionValidation.NodeJsEntryPointEnvironmentVariable] = props.EntryPoint;
-
-        return variables.Count == 0 ? null : variables;
-    }
-
-    private static CfnWebFunctionRevision.TelemetryConfigProperty? BuildTelemetryConfig(
-        IWebFunctionConstructProps props,
-        string? logGroupName)
-    {
-        var hasLevel = props.ApplicationLogLevel.HasValue || props.SystemLogLevel.HasValue;
-        if (logGroupName is null && !hasLevel)
+        if (props.EnvironmentVariables is null || props.EnvironmentVariables.Count == 0)
             return null;
 
-        return new CfnWebFunctionRevision.TelemetryConfigProperty
-        {
-            LoggingConfig = new CfnWebFunctionRevision.LoggingConfigProperty
-            {
-                LogGroup = logGroupName,
-                ApplicationLogLevel = props.ApplicationLogLevel?.ToString(),
-                SystemLogLevel = props.SystemLogLevel?.ToString(),
-            },
-        };
+        return new Dictionary<string, string>(props.EnvironmentVariables);
     }
 }
