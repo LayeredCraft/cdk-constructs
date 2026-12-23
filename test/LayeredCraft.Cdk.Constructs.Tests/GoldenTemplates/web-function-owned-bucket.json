@@ -68,12 +68,6 @@
         }
       }
     },
-    "webfunctionFunction46F1F768": {
-      "Type": "AWS::Lambda::WebFunction",
-      "Properties": {
-        "FunctionName": "golden-web-function"
-      }
-    },
     "webfunctionExecutionRole7793F0D5": {
       "Type": "AWS::IAM::Role",
       "Properties": {
@@ -123,6 +117,12 @@
       "UpdateReplacePolicy": "Delete",
       "DeletionPolicy": "Delete"
     },
+    "webfunctionFunction46F1F768": {
+      "Type": "AWS::Lambda::WebFunction",
+      "Properties": {
+        "FunctionName": "golden-web-function"
+      }
+    },
     "webfunctionRevisionB2BF6DC1": {
       "Type": "AWS::Lambda::WebFunctionRevision",
       "Properties": {
@@ -161,9 +161,9 @@
       "DependsOn": [
         "ArtifactsPolicy6E9058CC",
         "webfunctionExecutionRole7793F0D5",
-        "webfunctionFunction46F1F768",
         "webfunctionLocalLogGroup42143EB1",
-        "webfunctionLogGroup5C9D8E36"
+        "webfunctionLogGroup5C9D8E36",
+        "webfunctionFunction46F1F768"
       ]
     },
     "webfunctionDefaultEndpoint8A7C111C": {
@@ -186,6 +186,7 @@
         ]
       },
       "DependsOn": [
+        "webfunctionFunction46F1F768",
         "webfunctionRevisionB2BF6DC1"
       ]
     }

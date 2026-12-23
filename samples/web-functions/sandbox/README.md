@@ -47,7 +47,7 @@ Workloads:
 
 - The sandbox is a .NET 10 application. Its local `global.json` rolls the SDK forward so the library's
   `net11.0` preview target can be referenced.
-- **A CDK CLI that understands cloud assembly schema 55** (the library's `Amazon.CDK.Lib` 2.274.0 output).
+- **A CDK CLI that understands cloud assembly schema 55** (the library's `Amazon.CDK.Lib` 2.279.0 output).
   This needs CLI **2.1145.0 or newer**. The scripts pin `npx --yes aws-cdk@2.1145.0` in one place
   (`CDK_CLI_VERSION` in `common.sh`); override the whole command with `SANDBOX_CDK` (for example
   `SANDBOX_CDK="npx --yes aws-cdk@2.1146.1"`) if you need a different build.

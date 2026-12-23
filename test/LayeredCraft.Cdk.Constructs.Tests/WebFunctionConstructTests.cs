@@ -84,6 +84,20 @@ public class WebFunctionConstructTests
         throw new InvalidOperationException($"No log group named '{name}' was found.");
     }
 
+    private static JsonElement EndpointByName(JsonElement template, string endpointName)
+    {
+        foreach (var property in Resources(template).EnumerateObject())
+        {
+            if (property.Value.GetProperty("Type").GetString() == "AWS::Lambda::WebFunctionEndpoint"
+                && property.Value.GetProperty("Properties").GetProperty("EndpointName").GetString() == endpointName)
+            {
+                return property.Value;
+            }
+        }
+
+        throw new InvalidOperationException($"No endpoint named '{endpointName}' was found.");
+    }
+
     private static CfnBucket CfnBucketOf(Bucket bucket) => (CfnBucket)bucket.Node.DefaultChild!;
 
     private static void SetOwnedBucketVersioningStatus(Bucket bucket, string status)
@@ -530,6 +544,54 @@ public class WebFunctionConstructTests
     }
 
     [Fact]
+    public void Construct_ShouldExposeTheNativeL2WebFunction()
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var artifacts = Bucket.FromBucketName(stack, "Artifacts", "artifacts");
+
+        var construct = new WebFunctionConstruct(stack, "web-function", DefaultProps(artifacts));
+
+        construct.Function.Should().BeOfType<Amazon.CDK.AWS.Lambda.WebFunction>();
+        construct.Function.Resource.Node.Path.Should().EndWith("/Function");
+        construct.Function.ResourceRevision.Node.Path.Should().EndWith("/Revision");
+    }
+
+    [Fact]
+    public void Endpoint_ApplyRemovalPolicy_ShouldRetainTheDefaultEndpoint()
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var artifacts = Bucket.FromBucketName(stack, "Artifacts", "artifacts");
+        var construct = new WebFunctionConstruct(stack, "web-function", DefaultProps(artifacts));
+
+        construct.DefaultEndpoint.Node.DefaultChild.Should().BeAssignableTo<CfnResource>();
+        construct.DefaultEndpoint.ApplyRemovalPolicy(RemovalPolicy.RETAIN);
+
+        EndpointByName(TemplateJson(stack), "default").GetProperty("DeletionPolicy").GetString()
+            .Should().Be("Retain");
+    }
+
+    [Fact]
+    public void Endpoint_ApplyRemovalPolicy_ShouldRetainAnAddedEndpoint()
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var artifacts = Bucket.FromBucketName(stack, "Artifacts", "artifacts");
+        var construct = new WebFunctionConstruct(stack, "web-function", DefaultProps(artifacts));
+
+        var added = construct.AddEndpoint("public", new WebFunctionEndpointOptions
+        {
+            EndpointName = "public",
+            AuthType = WebFunctionAuthType.IamAuth,
+        });
+
+        added.Node.DefaultChild.Should().BeAssignableTo<CfnResource>();
+        added.ApplyRemovalPolicy(RemovalPolicy.RETAIN);
+
+        var template = TemplateJson(stack);
+        EndpointByName(template, "public").GetProperty("DeletionPolicy").GetString().Should().Be("Retain");
+        EndpointByName(template, "default").TryGetProperty("DeletionPolicy", out _).Should().BeFalse();
+    }
+
+    [Fact]
     public void Construct_ShouldNotAddPolicyForExternallyManagedBucket()
     {
         var (_, stack) = CdkTestHelper.CreateTestStack();
@@ -540,6 +602,22 @@ public class WebFunctionConstructTests
             "web-function",
             DefaultProps(artifacts, WebFunctionCodeBucketPolicy.ExternallyManaged));
 
+        ResourceOfType(TemplateJson(stack), "AWS::S3::BucketPolicy").Should().BeNull();
+    }
+
+    [Fact]
+    public void Construct_ShouldNotAddPolicyForImportedExternallyManagedBucket()
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var artifacts = Bucket.FromBucketName(stack, "Artifacts", "shared-artifacts");
+
+        _ = new WebFunctionConstruct(
+            stack,
+            "web-function",
+            DefaultProps(artifacts, WebFunctionCodeBucketPolicy.ExternallyManaged));
+
+        // An imported artifact bucket's policy is owned outside this app (Sharedale owns it in the account
+        // bootstrap stack), so the native L2 code must not contribute a statement and the construct must add none.
         ResourceOfType(TemplateJson(stack), "AWS::S3::BucketPolicy").Should().BeNull();
     }
 

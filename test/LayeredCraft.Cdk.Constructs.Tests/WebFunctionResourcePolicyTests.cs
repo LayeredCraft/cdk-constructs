@@ -6,6 +6,8 @@ using Amazon.CDK;
 using Amazon.CDK.Assertions;
 using Amazon.CDK.AWS.IAM;
 using Amazon.CDK.AWS.S3;
+using Amazon.JSII.Runtime.Deputy;
+using Constructs;
 using AwesomeAssertions;
 using LayeredCraft.Cdk.Constructs;
 using LayeredCraft.Cdk.Constructs.Models;
@@ -200,6 +202,174 @@ public class WebFunctionResourcePolicyTests
             .Select(statement => statement.GetProperty("Resource").GetProperty("Fn::GetAtt")[0].GetString())
             .ToList();
         endpointArns.Distinct().Should().HaveCount(2);
+    }
+
+    [Fact]
+    public void ResourcePolicy_ShouldKeepL2DirectStatementAddedBeforeWrapperGrant()
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var construct = CreateFunction(stack, out var endpoint);
+
+        construct.Function.AddToResourcePolicy(DirectStatement(endpoint));
+        endpoint.GrantCloudFrontInvoke(DistributionA);
+
+        var statements = ResourcePolicyStatements(TemplateJson(stack));
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "lambda.amazonaws.com");
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "cloudfront.amazonaws.com");
+    }
+
+    [Fact]
+    public void ResourcePolicy_ShouldKeepL2DirectStatementAddedAfterWrapperGrant()
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var construct = CreateFunction(stack, out var endpoint);
+
+        endpoint.GrantCloudFrontInvoke(DistributionA);
+        construct.Function.AddToResourcePolicy(DirectStatement(endpoint));
+
+        var statements = ResourcePolicyStatements(TemplateJson(stack));
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "lambda.amazonaws.com");
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "cloudfront.amazonaws.com");
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(2000)]
+    public void ResourcePolicy_ShouldIncludeStatementAddedByLaterAspect(double priority)
+    {
+        var (_, stack) = CdkTestHelper.CreateTestStack();
+        var construct = CreateFunction(stack, out var endpoint);
+
+        endpoint.GrantCloudFrontInvoke(DistributionA);
+
+        var options = priority < 0 ? null : new AspectOptions { Priority = priority };
+        var aspect = new AddDirectStatementAspect(construct, endpoint);
+        Aspects.Of(stack).Add(aspect, options);
+
+        var statements = ResourcePolicyStatements(TemplateJson(stack));
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "lambda.amazonaws.com");
+        statements.Should().Contain(statement => StatementServicePrincipal(statement) == "cloudfront.amazonaws.com");
+        statements.Should().NotContain(statement => StatementHasSid(statement));
+    }
+
+    private sealed class AddDirectStatementAspect : DeputyBase, IAspect
+    {
+        private readonly WebFunctionConstruct _construct;
+        private readonly WebFunctionEndpointConstruct _endpoint;
+        private bool _added;
+
+        internal AddDirectStatementAspect(
+            WebFunctionConstruct construct,
+            WebFunctionEndpointConstruct endpoint)
+            : base(new DeputyProps(Array.Empty<object>()))
+        {
+            _construct = construct;
+            _endpoint = endpoint;
+        }
+
+        public void Visit(IConstruct node)
+        {
+            if (_added || node is not Amazon.CDK.AWS.Lambda.CfnResourcePolicy)
+                return;
+
+            _added = true;
+            _construct.Function.AddToResourcePolicy(DirectStatement(_endpoint));
+        }
+    }
+
+    [Fact]
+    public void ResourcePolicy_ShouldSynthesizeTheSameStatementsRegardlessOfL2DirectAndWrapperOrder()
+    {
+        var (_, directFirst) = CdkTestHelper.CreateTestStack("order-a");
+        var constructA = CreateFunction(directFirst, out var endpointA);
+        constructA.Function.AddToResourcePolicy(DirectStatement(endpointA));
+        endpointA.GrantCloudFrontInvoke(DistributionA);
+
+        var (_, wrapperFirst) = CdkTestHelper.CreateTestStack("order-b");
+        var constructB = CreateFunction(wrapperFirst, out var endpointB);
+        endpointB.GrantCloudFrontInvoke(DistributionA);
+        constructB.Function.AddToResourcePolicy(DirectStatement(endpointB));
+
+        StatementSet(directFirst).Should().Be(StatementSet(wrapperFirst));
+    }
+
+    [Fact]
+    public void ResourcePolicy_ShouldStripSidsForManyStatementsRegardlessOfOrder()
+    {
+        var (_, forward) = CdkTestHelper.CreateTestStack("many-forward");
+        var forwardConstruct = CreateFunction(forward, out var forwardEndpoint);
+        AddManyStatements(forwardConstruct, forwardEndpoint, reverse: false);
+
+        var (_, reverse) = CdkTestHelper.CreateTestStack("many-reverse");
+        var reverseConstruct = CreateFunction(reverse, out var reverseEndpoint);
+        AddManyStatements(reverseConstruct, reverseEndpoint, reverse: true);
+
+        var forwardSet = StatementSet(forward);
+        forwardSet.Should().NotContain("Sid");
+        forwardSet.Should().Be(StatementSet(reverse));
+    }
+
+    // Mixes wrapper grants and direct L2 contributions so the policy has well over the number of statements a fixed
+    // range would cover, in an order the caller controls.
+    private static void AddManyStatements(
+        WebFunctionConstruct construct,
+        WebFunctionEndpointConstruct endpoint,
+        bool reverse)
+    {
+        const int count = 72;
+
+        var indices = Enumerable.Range(0, count).ToList();
+        if (reverse)
+            indices.Reverse();
+
+        foreach (var index in indices)
+        {
+            if (index % 2 == 0)
+            {
+                endpoint.GrantCloudFrontInvoke(
+                    $"arn:aws:cloudfront::123456789012:distribution/E{index:D4}");
+            }
+            else
+            {
+                construct.Function.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+                {
+                    Effect = Effect.ALLOW,
+                    Actions = ["lambda:InvokeWebFunctionEndpoint"],
+                    Resources = [endpoint.EndpointArn],
+                    Principals = [new ServicePrincipal($"s{index:D4}.amazonaws.com")],
+                }));
+            }
+        }
+    }
+
+    private static PolicyStatement DirectStatement(WebFunctionEndpointConstruct endpoint)
+        => new(new PolicyStatementProps
+        {
+            Effect = Effect.ALLOW,
+            Actions = ["lambda:InvokeWebFunctionEndpoint"],
+            Resources = [endpoint.EndpointArn],
+            Principals = [new ServicePrincipal("lambda.amazonaws.com")],
+        });
+
+    private static IReadOnlyList<JsonElement> ResourcePolicyStatements(JsonElement template)
+        => ResourcesOfTypeStatements(template, "AWS::Lambda::ResourcePolicy").EnumerateArray().ToList();
+
+    private static bool StatementHasSid(JsonElement statement)
+        => statement.TryGetProperty("Sid", out _);
+
+    private static string? StatementServicePrincipal(JsonElement statement)
+        => statement.TryGetProperty("Principal", out var principal)
+           && principal.TryGetProperty("Service", out var service)
+            ? service.GetString()
+            : null;
+
+    private static string StatementSet(Stack stack)
+    {
+        var statements = ResourcePolicyStatements(TemplateJson(stack))
+            .Select(statement => JsonSerializer.Serialize(statement))
+            .ToList();
+        statements.Sort(StringComparer.Ordinal);
+        return string.Join("|", statements);
     }
 
     [Fact]

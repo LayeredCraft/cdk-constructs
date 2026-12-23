@@ -1,37 +1,40 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using Amazon.CDK;
 using Amazon.CDK.AWS.IAM;
 using Amazon.CDK.AWS.Lambda;
 using Constructs;
 using LayeredCraft.Cdk.Constructs.Models;
-// Amazon.CDK.Lib 2.278.0 adds same-named Web Function types to Amazon.CDK.AWS.Lambda;
+// Amazon.CDK.Lib adds same-named Web Function types to Amazon.CDK.AWS.Lambda;
 // these aliases keep this library's own types unambiguous.
 using IWebFunctionEndpointOptions = LayeredCraft.Cdk.Constructs.Models.IWebFunctionEndpointOptions;
 using WebFunctionAuthType = LayeredCraft.Cdk.Constructs.Models.WebFunctionAuthType;
 using WebFunctionEndpointAttributes = LayeredCraft.Cdk.Constructs.Models.WebFunctionEndpointAttributes;
 using WebFunctionEndpointType = LayeredCraft.Cdk.Constructs.Models.WebFunctionEndpointType;
+using L2WebFunctionEndpoint = Amazon.CDK.AWS.Lambda.WebFunctionEndpoint;
 
 namespace LayeredCraft.Cdk.Constructs;
 
 /// <summary>
-/// A Web Function endpoint. Owns a single <c>AWS::Lambda::WebFunctionEndpoint</c> whose logical child id is
-/// <c>Resource</c>. Instances are created by <see cref="WebFunctionConstruct"/>.
+/// A Web Function endpoint, backed by the native <see cref="L2WebFunctionEndpoint"/> L2. Its underlying
+/// <c>AWS::Lambda::WebFunctionEndpoint</c> keeps the logical id the pre-L2 implementation generated
+/// (<c>{construct}/{endpointId}/Resource</c>). Instances are created by <see cref="WebFunctionConstruct"/>.
 /// </summary>
 public sealed class WebFunctionEndpointConstruct : Resource, IWebFunctionEndpoint, IResourceWithPolicyV2
 {
-    private readonly CfnWebFunctionEndpoint _resource;
+    private readonly L2WebFunctionEndpoint _endpoint;
 
     internal WebFunctionEndpointConstruct(
         Construct scope,
         string id,
         WebFunctionConstruct webFunction,
-        IWebFunctionEndpointOptions options)
+        IWebFunctionEndpointOptions options,
+        L2WebFunctionEndpoint endpoint)
         : base(scope, id)
     {
         ArgumentNullException.ThrowIfNull(webFunction);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(endpoint);
 
         WebFunctionValidation.ValidateEndpointName(options.EndpointName);
         WebFunctionValidation.ValidateRegions(options.EndpointType, options.Regions, Stack.Of(webFunction).Region);
@@ -43,32 +46,11 @@ public sealed class WebFunctionEndpointConstruct : Resource, IWebFunctionEndpoin
         AuthType = options.AuthType;
         EndpointType = options.EndpointType;
         Regions = options.Regions;
+        _endpoint = endpoint;
 
-        _resource = new CfnWebFunctionEndpoint(this, "Resource", new CfnWebFunctionEndpointProps
-        {
-            AuthType = options.AuthType.ToString(),
-            EndpointName = options.EndpointName,
-            EndpointType = options.EndpointType.ToString(),
-            FunctionName = webFunction.FunctionName,
-            Description = options.Description,
-            Regions = options.Regions.Count > 0 ? options.Regions.ToArray() : null,
-            RevisionWeights = new CfnWebFunctionEndpoint.IRevisionWeightProperty[]
-            {
-                new CfnWebFunctionEndpoint.RevisionWeightProperty
-                {
-                    RevisionId = webFunction.RevisionId,
-                    Weight = 100,
-                },
-            },
-            ScalingConfig = options.MaxEnvironments.HasValue
-                ? new CfnWebFunctionEndpoint.ScalingConfigProperty { MaxEnvironments = options.MaxEnvironments.Value }
-                : null,
-            ThrottleConfig = options.RateLimit.HasValue
-                ? new CfnWebFunctionEndpoint.ThrottleConfigProperty { RateLimit = options.RateLimit.Value }
-                : null,
-        });
-
-        Node.DefaultChild = _resource;
+        endpoint.Resource.OverrideLogicalId(WebFunctionLogicalIds.Reserve(this, "Resource"));
+        endpoint.Resource.FunctionName = webFunction.FunctionName;
+        Node.DefaultChild = endpoint.Resource;
 
         EmitRemoteCompanionWarning(webFunction);
     }
@@ -121,10 +103,10 @@ public sealed class WebFunctionEndpointConstruct : Resource, IWebFunctionEndpoin
     public IReadOnlyList<string> Regions { get; }
 
     /// <summary>The endpoint ARN.</summary>
-    public string EndpointArn => _resource.AttrEndpointArn;
+    public string EndpointArn => _endpoint.EndpointArn;
 
     /// <summary>The endpoint domain name.</summary>
-    public string DomainName => _resource.AttrDomainName;
+    public string DomainName => _endpoint.DomainName;
 
     /// <summary>The endpoint URL.</summary>
     public string Url => $"https://{DomainName}";
@@ -205,8 +187,6 @@ public sealed class WebFunctionEndpointConstruct : Resource, IWebFunctionEndpoin
 
         AddToResourcePolicy(statement);
     }
-
-    internal CfnWebFunctionEndpoint CfnEndpoint => _resource;
 
     /// <inheritdoc />
     public Grant GrantInvoke(IGrantable grantee) => GrantInvoke(grantee, new WebFunctionInvokeGrantOptions());
